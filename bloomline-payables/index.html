@@ -544,6 +544,8 @@ function gather(sid){
     if(!cutoff || dd>=cutoff){ cutoff=dd; lastStmt=d; closing = (d.closing && d.closing[sid]!=null) ? C(d.closing[sid]) : null; }
   }
   const stmtBatch = lastStmt ? (lastStmt.batch||lastStmt.id) : null;
+  const stmtRefs = new Set((lastStmt?.lines||[]).filter(l=>l.s===sid).map(l=>nref(l.r)).filter(Boolean));
+  const EMAIL_LAG = 7; // farms often email an invoice a day or two after the statement is cut, dated before it
   for(const d of docs){
     const code = KIND[d.kind]?.code; if(!code) continue;
     const lines = (d.lines||[]).filter(l=>l.s===sid);
@@ -557,7 +559,8 @@ function gather(sid){
     lines.forEach((l,ix)=>{
       if(start && l.d && l.d<start && code!=='S') return;
       if(code==='B' && l.t!=='pay') return;
-      if(d.emailInvoice && cutoff && l.d && l.d<=cutoff) return; // invoice emails only fill the gap after the latest statement
+      /* invoice emails only fill the gap after the latest statement: skip one the statement lists, or one dated well before it (already paid) */
+      if(d.emailInvoice && cutoff && ((nref(l.r) && stmtRefs.has(nref(l.r))) || (l.d && dms(l.d) < dms(cutoff)-EMAIL_LAG*DAY))) return;
       const line = {t:l.t, d:l.d||'', r:l.r||'', awb:l.awb||'', c:C(l.a), ap:Array.isArray(l.ap)?l.ap:[], m:l.m||'', n:l.n||'', v:!!l.v, doc:d.id, ix:(d.lines||[]).indexOf(l), docName:d.fileName||'', src:code};
       let key = l.t==='pay' ? `pay|${line.d}|${line.c}|${nref(line.r)}` : (nref(line.r) ? `${l.t}|${nref(line.r)}` : `${l.t}|${line.d}|${line.c}`);
       if(seenHere[key]){ let n=2; while(seenHere[key+'#'+n]) n++; key=key+'#'+n; }
@@ -614,6 +617,10 @@ function supplierModel(sid){
   /* ---- allocation: credits & payments to invoices, named invoices first, then oldest first ---- */
   const invs = rows.filter(r=>r.t==='inv').sort((a,b)=>a.d<b.d?-1:a.d>b.d?1:0);
   const byRef = new Map(invs.map(r=>[nref(r.ref),r]));
+  /* A statement is a snapshot of what is still open. A payment dated on or before it that names invoices, none of which
+     are on it any more, is already reflected in it: the farm took those invoices off. It must not be subtracted again. */
+  const onStmt = new Set(rows.filter(r=>r.s).map(r=>nref(r.ref)).filter(Boolean));
+  pays.forEach(r=>{ r.cleared = !!(g.lastStmt && g.cutoff && !r.s && r.d && r.d<=g.cutoff && r.ap.length && r.ap.every(x=>!onStmt.has(nref(x)))); r.off=0; });
   const crs = rows.filter(r=>r.t==='cr').map(r=>({row:r, d:r.d, amt:r.amt, ap:[...(r.s?.ap||[]),...(r.k?.ap||[])], alloc:[]}));
   const flows = [...crs, ...pays.map(p=>({row:p, d:p.d, amt:p.amt, ap:p.ap, alloc:p.alloc}))].sort((a,b)=>a.d<b.d?-1:1);
   let unapplied=0;
@@ -621,6 +628,7 @@ function supplierModel(sid){
     let left=f.amt; const applied=[];
     const take=inv=>{ if(left<=0||inv.open<=0) return; const x=Math.min(left,inv.open); inv.open-=x; left-=x; f.alloc.push(inv); inv.paidBy.push(f.row); applied.push({inv,x}); };
     f.ap.forEach(ref=>{ const inv=byRef.get(nref(ref)); if(inv) take(inv); });
+    if(f.row.cleared){ f.row.off=left; left=0; }
     for(const inv of invs){ if(left<=0) break; take(inv); }
     unapplied+=left;
     /* what this payment settles, Bloom-Line style: whole invoices, a split of one, or credit left over */
@@ -657,7 +665,8 @@ function supplierModel(sid){
     if(r.p&&r.k&&r.s){ st='ok'; lb='3-way match'; }
     else if(r.p&&r.s){ st='warn'; lb='Not in Komet'; act='Record this payment in Komet.'; }
     else if(r.p){
-      if(!g.lastStmt){ st='pend'; lb='No statement'; }
+      if(r.cleared){ st='ok'; lb='Cleared on stmt'; act=''; }
+      else if(!g.lastStmt){ st='pend'; lb='No statement'; }
       else if(after(r.d)){ st='pend'; lb='After statement'; }
       else if(r.alloc.length && r.alloc.every(i=>!i.s)){ st='ok'; lb='Cleared on stmt'; }
       else { st='bad'; lb='Not credited'; act='Send this proof of payment to the farm and ask them to apply it.'; }
@@ -689,7 +698,7 @@ function supplierModel(sid){
   const signed=l=> l.t==='inv'?l.c:-l.c;
   const stmtLines = sum(g.S,signed), komet = sum(g.K,signed), proven = sum(g.P.filter(l=>l.t==='pay'),l=>l.c);
   const stmt = g.closing!=null ? g.closing : stmtLines;
-  const rec = sum(rows,r=>r.sign*r.amt) - sum(pays,r=>r.amt);
+  const rec = sum(rows,r=>r.sign*r.amt) - sum(pays,r=>r.amt-(r.off||0));
   const bridge=[];
   if(g.lastStmt){
     if(g.closing!=null && g.closing!==stmtLines) bridge.push({lb:'Statement total vs. its listed lines', v:stmtLines-g.closing});
@@ -697,7 +706,7 @@ function supplierModel(sid){
     add('Komet invoices not on statement (incl. pending)', sum(rows.filter(r=>r.t==='inv'&&!r.s),r=>r.amt));
     add('Komet credits not on statement', -sum(rows.filter(r=>r.t==='cr'&&!r.s),r=>r.amt));
     add('Amount differences (Komet amount used)', sum(rows.filter(r=>r.s&&r.k),r=>r.sign*(r.k.c-r.s.c)));
-    add('Payments the statement does not show', -sum(pays.filter(r=>!r.s),r=>r.amt));
+    add('Payments the statement does not show', -sum(pays.filter(r=>!r.s),r=>r.amt-(r.off||0)));
   }
   const all=[...rows,...pays];
   const nOk=all.filter(r=>r.st==='ok'||r.st==='res').length, nEx=all.filter(r=>r.st==='bad'||r.st==='warn').length;
